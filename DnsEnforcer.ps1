@@ -106,32 +106,47 @@ function Reset-GroupRules {
         Remove-NetFirewallRule -ErrorAction SilentlyContinue
 }
 
-function Ensure-BasePolicy {
-    Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Block | Out-Null
+function Ensure-BasePolicy([bool]$strictDnsEnforcement) {
+    $outbound = if ($strictDnsEnforcement) { 'Block' } else { 'Allow' }
+    Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction $outbound | Out-Null
 }
 
 function Allow-Rule($name, $proto, $rport, $raddr) {
-    New-NetFirewallRule `
-        -DisplayName $name `
-        -Group $Group `
-        -Direction Outbound `
-        -Action Allow `
-        -Protocol $proto `
-        -RemotePort $rport `
-        -RemoteAddress $raddr `
-        -Profile Any | Out-Null
+    $common = @{
+        DisplayName   = $name
+        Group         = $Group
+        Direction     = 'Outbound'
+        Action        = 'Allow'
+        Protocol      = $proto
+        RemoteAddress = $raddr
+        Profile       = 'Any'
+    }
+
+    if ($proto -in @('TCP', 'UDP')) {
+        New-NetFirewallRule @common -RemotePort $rport | Out-Null
+    }
+    else {
+        New-NetFirewallRule @common | Out-Null
+    }
 }
 
 function Block-Rule($name, $proto, $rport, $raddr) {
-    New-NetFirewallRule `
-        -DisplayName $name `
-        -Group $Group `
-        -Direction Outbound `
-        -Action Block `
-        -Protocol $proto `
-        -RemotePort $rport `
-        -RemoteAddress $raddr `
-        -Profile Any | Out-Null
+    $common = @{
+        DisplayName   = $name
+        Group         = $Group
+        Direction     = 'Outbound'
+        Action        = 'Block'
+        Protocol      = $proto
+        RemoteAddress = $raddr
+        Profile       = 'Any'
+    }
+
+    if ($proto -in @('TCP', 'UDP')) {
+        New-NetFirewallRule @common -RemotePort $rport | Out-Null
+    }
+    else {
+        New-NetFirewallRule @common | Out-Null
+    }
 }
 
 function Apply-Policy($ctx) {
@@ -152,8 +167,9 @@ function Apply-Policy($ctx) {
 
     $decision = Resolve-DnsMode -ctx $ctx -approved4 $ApprovedDns4 -approved6 $ApprovedDns6
     $dnsTargets = @($decision.DnsTargets | Select-Object -Unique)
+    $strictMode = @('direct-approved', 'router-enforce-approved') -contains $decision.Mode
 
-    Ensure-BasePolicy
+    Ensure-BasePolicy -strictDnsEnforcement $strictMode
     Reset-GroupRules
 
     if ($dnsTargets.Count -gt 0) {
@@ -163,14 +179,31 @@ function Apply-Policy($ctx) {
         }
     }
 
-    # General web access
-    Allow-Rule 'Allow HTTP (TCP 80)'   'TCP' 80  'Any'
-    Allow-Rule 'Allow HTTPS (TCP 443)' 'TCP' 443 'Any'
-    Allow-Rule 'Allow HTTPS/QUIC transport (UDP 443)' 'UDP' 443 'Any'
+    if ($strictMode) {
+        # General web access in strict mode (outbound default block).
+        Allow-Rule 'Allow HTTP (TCP 80)'   'TCP' 80  'Any'
+        Allow-Rule 'Allow HTTPS (TCP 443)' 'TCP' 443 'Any'
+        Allow-Rule 'Allow HTTPS/QUIC transport (UDP 443)' 'UDP' 443 'Any'
 
-    # DHCP
-    Allow-Rule 'Allow DHCPv4 client (UDP 67-68)' 'UDP' '67-68' 'Any'
-    Allow-Rule 'Allow DHCPv6 client (UDP 546-547)' 'UDP' '546-547' 'Any'
+        # DHCP
+        Allow-Rule 'Allow DHCPv4 client (UDP 67-68)' 'UDP' '67-68' 'Any'
+        Allow-Rule 'Allow DHCPv6 client (UDP 546-547)' 'UDP' '546-547' 'Any'
+
+        # Connectivity diagnostics
+        Allow-Rule 'Allow ICMPv4' 'ICMPv4' 'Any' 'Any'
+        Allow-Rule 'Allow ICMPv6' 'ICMPv6' 'Any' 'Any'
+    }
+    else {
+        # Best-effort DNS enforcement for fallback mode with outbound default allow.
+        $detectedTargets = @($ctx.Dns4 + $ctx.Dns6 | Select-Object -Unique)
+        $blockedTargets = @(
+            $detectedTargets | Where-Object { $_ -and ($_ -notin $dnsTargets) }
+        )
+        foreach ($dns in $blockedTargets) {
+            Block-Rule "Block DNS UDP 53 to $dns" 'UDP' 53 $dns
+            Block-Rule "Block DNS TCP 53 to $dns" 'TCP' 53 $dns
+        }
+    }
 
     # Block classic DoT
     Block-Rule 'Block DoT (TCP 853)' 'TCP' 853 'Any'
@@ -243,9 +276,18 @@ function Resolve-DnsMode($ctx, $approved4, $approved6) {
 
     if (($local4.Count -gt 0 -or $local6.Count -gt 0) -and $all4AreLocal -and $all6AreLocal) {
         return [pscustomobject]@{
-            Mode       = 'local-gateway'
-            DnsTargets = @($local4 + $local6 | Select-Object -Unique)
-            Reason     = 'Detected only local/gateway DNS forwarders'
+            Mode       = 'router-enforce-approved'
+            DnsTargets = @($approved4 + $approved6 | Select-Object -Unique)
+            Reason     = 'Detected local/gateway DNS; enforcing approved resolver targets'
+        }
+    }
+
+    $detectedAny = @($detected4 + $detected6 | Select-Object -Unique)
+    if ($detectedAny.Count -gt 0) {
+        return [pscustomobject]@{
+            Mode       = 'carrier-fallback'
+            DnsTargets = $detectedAny
+            Reason     = 'Detected non-approved/non-local DNS; allowing detected resolver(s) as fallback'
         }
     }
 
